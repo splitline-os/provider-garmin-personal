@@ -25,7 +25,7 @@ $activities = $provider->fetchActivities($context, offset: 0, limit: 20);
 
 ## Contributing
 
-This repository is a **read-only subtree split**. Please submit all issues and pull requests to [splitline-php/ingest](https://github.com/splitline-php/ingest).
+This repository is a **read-only subtree split**. Please submit all issues and pull requests to [splitline-os/ingest](https://github.com/splitline-os/ingest).
 
 ## License
 
