@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Splitline\ProviderGarminPersonal;
 
 use Carbon\CarbonImmutable;
+use Closure;
 use Splitline\Core\Analytics\ActivityClassifier;
 use Splitline\Core\Data\DailyHealthMetricData;
 use Splitline\Core\Data\FitnessAgeData;
@@ -47,9 +48,23 @@ final class GarminPersonalMapper
         'fastestSplit_40000' => ['distance_key' => '40k', 'distance_meters' => 40000.0],
     ];
 
+    private ?Closure $skippedWeightLogger = null;
+
     public function __construct(
         private readonly ActivityClassifier $classifier = new ActivityClassifier,
     ) {}
+
+    /**
+     * Register a callback invoked once per mapWeightMeasurements() call with
+     * the number of skipped entries. A Closure keeps this package free of any
+     * logging dependency; the host application wires it to its own logger.
+     *
+     * @param  Closure(int): void  $skippedWeightLogger
+     */
+    public function setSkippedWeightLogger(Closure $skippedWeightLogger): void
+    {
+        $this->skippedWeightLogger = $skippedWeightLogger;
+    }
 
     /**
      * Map a Garmin Connect activity summary or detail payload into a canonical NormalizedActivity DTO.
@@ -682,6 +697,7 @@ final class GarminPersonalMapper
         }
 
         $results = [];
+        $skippedCount = 0;
 
         foreach ($summaries as $summaryItem) {
             $summary = PayloadCoercer::asAssocArray($summaryItem);
@@ -706,26 +722,46 @@ final class GarminPersonalMapper
                 }
 
                 $samplePk = PayloadCoercer::asInt($metric['samplePk'] ?? null);
+                $timestampGmtMs = PayloadCoercer::asInt($metric['timestampGMT'] ?? null);
                 $weightGrams = PayloadCoercer::asInt($metric['weight'] ?? null);
 
-                if ($samplePk === null || $samplePk <= 0 || $weightGrams === null || $weightGrams <= 0) {
+                $hasUsableSamplePk = $samplePk !== null && $samplePk > 0;
+                $hasUsableTimestampGmt = $timestampGmtMs !== null && $timestampGmtMs > 0;
+
+                // The Personal API now omits samplePk (and sourceType) for recent
+                // weigh-ins. Fall back to a deterministic identity derived from
+                // timestampGMT, which is a true UTC instant. The `date` field is
+                // offset to local time, so it must never be used as an identity
+                // or as a UTC instant.
+                if ($weightGrams === null || $weightGrams <= 0 || (! $hasUsableSamplePk && ! $hasUsableTimestampGmt)) {
+                    $skippedCount++;
+
                     continue;
                 }
 
-                $measuredAt = PayloadCoercer::timestampMsToUtc($metric['timestampGMT'] ?? null)
-                    ?? PayloadCoercer::timestampMsToUtc($metric['date'] ?? null);
+                // Entries with a samplePk keep the previous measured_at
+                // derivation (timestampGMT, falling back to `date`). The
+                // `date` fallback is only ever used for that legacy path;
+                // synthetic identities are derived from timestampGMT alone.
+                $measuredAt = $hasUsableTimestampGmt
+                    ? PayloadCoercer::timestampMsToUtc($timestampGmtMs)
+                    : ($hasUsableSamplePk
+                        ? PayloadCoercer::timestampMsToUtc($metric['date'] ?? null)
+                        : null);
 
                 $calendarDate = PayloadCoercer::extractDateString($metric['calendarDate'] ?? null)
                     ?? $summaryDate
                     ?? $measuredAt?->setTimezone($timezone)->format('Y-m-d');
 
                 if ($calendarDate === null) {
+                    $skippedCount++;
+
                     continue;
                 }
 
                 $results[] = new WeightMeasurementData(
                     provider: self::PROVIDER_ID,
-                    externalId: (string) $samplePk,
+                    externalId: $hasUsableSamplePk ? (string) $samplePk : 'timestampGMT:'.$timestampGmtMs,
                     calendarDate: $calendarDate,
                     weightGrams: $weightGrams,
                     measuredAt: $measuredAt,
@@ -737,6 +773,10 @@ final class GarminPersonalMapper
                     sourceType: PayloadCoercer::asString($metric['sourceType'] ?? null),
                 );
             }
+        }
+
+        if ($skippedCount > 0 && $this->skippedWeightLogger !== null) {
+            ($this->skippedWeightLogger)($skippedCount);
         }
 
         return $results;
